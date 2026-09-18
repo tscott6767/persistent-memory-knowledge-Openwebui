@@ -69,7 +69,8 @@ class Tools:
             lines.append(f"[mem_{hit['id']}] sim={round(hit['sim'],3)}{tag_str} — {snip}")
         return "\n---\n".join(lines)
 
-    def memory_store(self, text: str, tags: str = "", pin: bool = False, __user__: dict = None) -> str:
+    def memory_store(self, text: str, tags: str = "", pin: bool = False,
+                     privacy: str = "cloud_ok", __user__: dict = None) -> str:
         """
         Store a memory. Default is UNPINNED — fully searchable, no ranking priority.
         Use pin=true ONLY for critical items that must get recall priority
@@ -83,6 +84,8 @@ class Tools:
             tags: Comma-separated tags (e.g. "technical,reference"). Optional.
             pin: Default False (normal memory, searchable only). True = pinned
                 priority memory (ranking boost, 0.45 relevance floor).
+            privacy: "cloud_ok" (default) | "local_only" | "household". local_only
+                content is stripped before any cloud-routed request (privacy gate).
         Returns:
             Confirmation with the new memory ID.
         """
@@ -97,12 +100,14 @@ class Tools:
             # v5.2.1: single path via store_memory — tags + dedup now honored;
             # the pin flag controls priority instead of always pinning.
             mem_id = mc.store_memory(user_id, "manual", text, "",
-                                     tags=tags or None, pinned=bool(pin))
+                                     tags=tags or None, pinned=bool(pin),
+                                     privacy=privacy)
             if mem_id is None:
                 return "⚠️ Not stored — near-duplicate of a very recent memory (dedup)."
+            priv = (privacy or "cloud_ok").strip().lower()
             if pin:
-                return f"✅ Stored as PINNED memory mem_{mem_id} (recall priority). Tags: {tags or 'none'}"
-            return f"✅ Stored as memory mem_{mem_id} (unpinned — searchable, no priority). Tags: {tags or 'none'}"
+                return f"✅ Stored as PINNED memory mem_{mem_id} (recall priority). Tags: {tags or 'none'}. Privacy: {priv}"
+            return f"✅ Stored as memory mem_{mem_id} (unpinned — searchable, no priority). Tags: {tags or 'none'}. Privacy: {priv}"
         except RuntimeError as e:
             return f"Error: {e}"
 
@@ -129,18 +134,19 @@ class Tools:
         with mc.db_connect() as conn:
             row = conn.execute(
                 "SELECT id, user_msg, assistant_msg, tags, timestamp, "
-                "conversation_id, use_count, pinned "
+                "conversation_id, use_count, pinned, privacy "
                 "FROM memories WHERE id=? AND user_id IN (?, ?) AND deleted_at IS NULL",
                 (mem_id, user_id, mc.HOUSEHOLD_USER_ID)).fetchone()
         if not row:
             return f"❌ No memory found with ID mem_{mem_id}"
-        mid, user_msg, assistant_msg, tags_str, ts, conv_id, use_count, pinned = row
+        mid, user_msg, assistant_msg, tags_str, ts, conv_id, use_count, pinned, privacy = row
         lines = [f"**Memory mem_{mid}**", f"📅 {ts}"]
         if tags_str:
             lines.append(f"🏷️ Tags: {tags_str}")
         if conv_id:
             lines.append(f"💬 Conversation: {conv_id[:8]}")
         lines.append(f"📊 Recalled {use_count or 0} times")
+        lines.append(f"🔒 Privacy: {privacy or 'cloud_ok'}")
         if pinned:
             lines.append("📌 Pinned")
         lines.append("")
@@ -429,7 +435,7 @@ class Tools:
 
     def knowledge_add(self, content: str, source: str = "", confidence: float = 0.7,
                       scope: str = "user", tags: str = "", title: str = "",
-                      __user__: dict = None) -> str:
+                      privacy: str = "cloud_ok", __user__: dict = None) -> str:
         """
         Store a knowledge item — a durable fact, reference, or instruction.
         Unlike auto-stored memories, knowledge items are explicitly curated.
@@ -441,6 +447,8 @@ class Tools:
             scope: Visibility — "user" (personal), "household", or "global". Default "user".
             tags: Comma-separated tags (e.g. "technical,reference"). Optional.
             title: Short title for the knowledge item. Optional.
+            privacy: "cloud_ok" (default) | "local_only" | "household". local_only
+                content is stripped before any cloud-routed request (privacy gate).
         Returns:
             Confirmation with the new knowledge ID.
         """
@@ -458,7 +466,8 @@ class Tools:
                 confidence=confidence,
                 scope=scope.strip().lower(),
                 tags=tags.strip() or None,
-                title=title.strip() or None)
+                title=title.strip() or None,
+                privacy=privacy)
         except (ValueError, RuntimeError) as e:
             return f"Error: {e}"
         owner = mc.scope_to_owner(scope, user_id)
@@ -466,8 +475,10 @@ class Tools:
                        else ("🌐 global" if owner == mc.GLOBAL_OWNER_ID else "personal"))
         src_label = mc.normalize_domain(source) if source else "no-source"
         tag_info = f", tags={tags}" if tags else ""
+        priv = (privacy or "cloud_ok").strip().lower()
         return (f"✅ Stored as knowledge id={kid} ({owner_label}, "
-                f"conf={round(confidence,2)}, source={src_label}{tag_info}, len={len(content)}).\n"
+                f"conf={round(confidence,2)}, source={src_label}{tag_info}, "
+                f"privacy={priv}, len={len(content)}).\n"
                 f"Retrieve with: knowledge_show(id={kid})")
 
     def knowledge_search(self, query: str, __user__: dict = None) -> str:
@@ -559,15 +570,15 @@ class Tools:
         with mc.db_connect() as conn:
             row = conn.execute(
                 "SELECT id, owner_user_id, scope, title, content, source_url, "
-                "source_domain, confidence, tags, pinned, timestamp, LENGTH(content) "
+                "source_domain, confidence, tags, pinned, timestamp, LENGTH(content), privacy "
                 "FROM knowledge_items WHERE id=? AND owner_user_id IN (?, ?, ?) AND deleted_at IS NULL",
                 (kid, user_id, mc.HOUSEHOLD_USER_ID, mc.GLOBAL_OWNER_ID)).fetchone()
         if not row:
             return f"❌ No knowledge item with id={kid} (or not accessible)."
         (kid, owner, scope, title, content, src_url, src_dom, conf,
-         tags, pinned, ts, content_len) = row
+         tags, pinned, ts, content_len, privacy) = row
         header = (
-            f"id={kid} scope={scope} owner={owner} pinned={bool(pinned)}\n"
+            f"id={kid} scope={scope} owner={owner} pinned={bool(pinned)} privacy={privacy or 'cloud_ok'}\n"
             f"title={title or '(none)'}\n"
             f"source_url={src_url or '(none)'} | source_domain={src_dom or '(none)'}\n"
             f"confidence={conf} tags={tags or '(none)'}\n"

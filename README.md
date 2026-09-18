@@ -90,7 +90,7 @@ Exchanges are skipped when:
 | Method | Description |
 |--------|-------------|
 | `memory_search(query)` | Semantic search of past memories |
-| `memory_store(text, tags)` | Store a pinned memory |
+| `memory_store(text, tags, pin=False)` | Store a memory. Unpinned by default — fully searchable, no ranking priority. `pin=true` only for critical items (current infra state, standing decisions, corrections). Pinned items still must clear a 0.45 relevance floor (v5.2) — pin sparingly |
 | `memory_get(id)` | Get full memory by ID |
 | `memory_delete(id)` | Soft-delete a memory |
 | `memory_list(pinned_only)` | List memories (20 most recent) |
@@ -233,6 +233,8 @@ All configuration is via environment variables (set in OWUI container):
 
 | Version | Date | Changes |
 |---------|------|---------|
+| Memory Core v5.2.1 | Sep 2026 | `memory_store` defaults to UNPINNED (`pin=` opt-in) so routine output can't claim recall priority; tags + dedup honoured on the manual store path; `privacy` column (cloud_ok/local_only/household, schema v5) threads store/search for the routing-aware privacy gate |
+| Memory Core v5.2 | Sep 2026 | Pinned items must clear a 0.45 relevance floor and no longer bypass the similarity gates — root-cause fix for "clouded recall" (pinned junk at sim 0.31–0.48 was crowding the auto-recall slots) |
 | Memory Filter v5.1 | Aug 2026 | Pattern-based tagging, technical content extraction, trivial exchange filtering |
 | Memory Filter v5.0 | Aug 2026 | Initial filter release — auto-recall + auto-store |
 | System Prompt v4 | Aug 2026 | Memory Storage Protocol (7 triggers), 5-layer hierarchy, CK canary |

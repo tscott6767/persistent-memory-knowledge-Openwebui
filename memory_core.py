@@ -97,9 +97,18 @@ GLOBAL_OWNER_ID = "global"
 
 PRUNE_AGE_DAYS = 90
 PRUNE_MAX_USE_COUNT = 0
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
-ALLOWED_KV_KEYS = {"source", "confidence", "scope", "tags", "title", "note"}
+ALLOWED_KV_KEYS = {"source", "confidence", "scope", "tags", "title", "note", "privacy"}
+
+# ── Privacy tier (routing-aware privacy gate, Sept 2026) ──
+# Enum of allowed privacy levels on memories + knowledge items.
+PRIVACY_VALUES = {"local_only", "household", "cloud_ok"}
+DEFAULT_PRIVACY = "cloud_ok"
+# Delimits local-only content inside the injected recall block. MUST match the
+# string hardcoded in /projects/sentra-router/app.py (cross-container coupling —
+# change in one place = change in both).
+LOCAL_ONLY_SECTION_MARKER = "LOCAL-ONLY CONTEXT (do not send to cloud):"
 
 # ───────────────────────── Token counting ─────────────────────────
 _tiktoken_enc = None
@@ -147,6 +156,11 @@ def truncate_to_budget(text: str, max_tokens: int) -> str:
     return clipped + " … [truncated]"
 
 # ───────────────────────── Lazy embedding model ─────────────────────────
+# GUARDRAIL (privacy gate, Sept 2026): embeddings MUST stay local. The embedding
+# vector of a memory is a semantic fingerprint of its (possibly private) content —
+# sending it to a cloud embedding API leaks the search itself. bge-m3 is loaded
+# locally via sentence-transformers (CPU here; pending GPU endpoint on the GPU node
+# stays local). Do NOT replace this with a cloud embedding endpoint.
 _EMB_MODEL = None
 _EMB_LAST_FAIL_AT = None
 _EMB_RETRY_AFTER_SEC = 60
@@ -197,28 +211,34 @@ def init_db():
                     summary TEXT, embedding BLOB, embedding_model TEXT,
                     embedding_dim INTEGER, pinned INTEGER DEFAULT 0,
                     use_count INTEGER DEFAULT 0, last_used_at DATETIME,
-                    deleted_at DATETIME, tags TEXT,
+                    deleted_at DATETIME, tags TEXT, privacy TEXT DEFAULT 'cloud_ok',
                     timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
                 )""")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_user ON memories(user_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_user_active ON memories(user_id, deleted_at)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_conv ON memories(conversation_id)")
-            # Ensure tags column exists
+            # Ensure tags + privacy columns exist (migrations for older DBs)
             cols = [r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()]
             if "tags" not in cols:
                 conn.execute("ALTER TABLE memories ADD COLUMN tags TEXT")
+            if "privacy" not in cols:
+                conn.execute("ALTER TABLE memories ADD COLUMN privacy TEXT DEFAULT 'cloud_ok'")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS knowledge_items (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, owner_user_id TEXT NOT NULL,
                     scope TEXT NOT NULL DEFAULT 'user', title TEXT, content TEXT NOT NULL,
                     source_url TEXT, source_domain TEXT, confidence REAL DEFAULT 0.7,
-                    tags TEXT, embedding BLOB, embedding_model TEXT, embedding_dim INTEGER,
+                    tags TEXT, privacy TEXT DEFAULT 'cloud_ok',
+                    embedding BLOB, embedding_model TEXT, embedding_dim INTEGER,
                     pinned INTEGER DEFAULT 0, use_count INTEGER DEFAULT 0,
                     last_used_at DATETIME, deleted_at DATETIME,
                     timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
                 )""")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_owner_active ON knowledge_items(owner_user_id, deleted_at)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_scope_active ON knowledge_items(scope, deleted_at)")
+            kcols = [r[1] for r in conn.execute("PRAGMA table_info(knowledge_items)").fetchall()]
+            if "privacy" not in kcols:
+                conn.execute("ALTER TABLE knowledge_items ADD COLUMN privacy TEXT DEFAULT 'cloud_ok'")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS source_policies (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, owner_user_id TEXT NOT NULL,
@@ -470,7 +490,7 @@ def search_memories(query: str, user_id: str, min_sim: float,
     with db_connect() as conn:
         rows = conn.execute(
             "SELECT id, summary, embedding, timestamp, pinned, user_id, "
-            "user_msg, assistant_msg, tags, conversation_id, use_count "
+            "user_msg, assistant_msg, tags, conversation_id, use_count, privacy "
             "FROM memories WHERE user_id IN (?, ?) AND deleted_at IS NULL "
             "AND embedding_model=? AND embedding_dim=?",
             (user_id, get_household_id(user_id), EMBED_MODEL_NAME, EMBED_DIM),
@@ -479,7 +499,7 @@ def search_memories(query: str, user_id: str, min_sim: float,
         return []
     scored = []
     for (mid, summary, blob, ts, pinned, owner, user_msg, assistant_msg,
-         tags_str, conv_id, use_count) in rows:
+         tags_str, conv_id, use_count, privacy) in rows:
         if not blob:
             continue
         if exclude_conversation_id and conv_id == exclude_conversation_id:
@@ -507,6 +527,7 @@ def search_memories(query: str, user_id: str, min_sim: float,
                 "assistant_msg": assistant_msg or "", "tags": mem_tags,
                 "conversation_id": conv_id or "", "recall_count": use_count or 0,
                 "pinned": bool(pinned), "timestamp": ts, "embedding": emb,
+                "privacy": privacy or DEFAULT_PRIVACY,
             })
     scored.sort(key=lambda x: x["weighted"], reverse=True)
     selected = []
@@ -637,7 +658,7 @@ def _keyword_fallback(query: str, user_id: str, limit: int,
     with db_connect() as conn:
         rows = conn.execute(
             f"""SELECT id, title, content, source_domain, source_url,
-                       confidence, pinned, owner_user_id, timestamp, tags
+                       confidence, pinned, owner_user_id, timestamp, tags, privacy
                 FROM knowledge_items
                 WHERE owner_user_id IN (?, ?, ?) AND deleted_at IS NULL
                   AND ({like_clauses})
@@ -645,7 +666,7 @@ def _keyword_fallback(query: str, user_id: str, limit: int,
             [*params, limit + len(exclude_ids)]).fetchall()
     results = []
     for (kid, title, content, domain, source_url, confidence, pinned,
-         owner, ts, tags_str) in rows:
+         owner, ts, tags_str, privacy) in rows:
         if kid in exclude_ids:
             continue
         d = normalize_domain(domain or source_url or "")
@@ -675,11 +696,11 @@ def _keyword_fallback(query: str, user_id: str, limit: int,
             weighted -= 0.08
         weighted += hit_count * 0.01
         weighted += time_decay(mem_tags, pinned, ts, full_detail_tags)
-        results.append((weighted, 0.0, kid, title, content, d, conf, pol, tags_str, None, hit_count))
+        results.append((weighted, 0.0, kid, title, content, d, conf, pol, tags_str, privacy or DEFAULT_PRIVACY, None, hit_count))
         if len(results) >= limit:
             break
     results.sort(key=lambda x: (x[-1], x[0]), reverse=True)
-    return [r[:10] for r in results]
+    return [r[:11] for r in results]
 
 def search_knowledge(query: str, user_id: str, min_sim: float,
                      top_k: int = MAX_KNOWLEDGE_ITEMS) -> list:
@@ -695,14 +716,14 @@ def search_knowledge(query: str, user_id: str, min_sim: float,
         with db_connect() as conn:
             rows = conn.execute(
                 "SELECT id, title, content, source_domain, source_url, confidence, "
-                "embedding, timestamp, pinned, owner_user_id, tags, use_count "
+                "embedding, timestamp, pinned, owner_user_id, tags, use_count, privacy "
                 "FROM knowledge_items "
                 "WHERE owner_user_id IN (?, ?, ?) AND deleted_at IS NULL "
                 "AND embedding_model=? AND embedding_dim=?",
                 (user_id, get_household_id(user_id), GLOBAL_OWNER_ID, EMBED_MODEL_NAME, EMBED_DIM),
             ).fetchall()
         for (kid, title, content, domain, source_url, confidence, blob,
-             ts, pinned, owner, tags_str, use_count) in rows:
+             ts, pinned, owner, tags_str, use_count, privacy) in rows:
             if not blob:
                 continue
             try:
@@ -737,7 +758,7 @@ def search_knowledge(query: str, user_id: str, min_sim: float,
             mem_tags = parse_tags(tags_str)
             weighted += time_decay(mem_tags, pinned, ts, full_detail_tags)
             if sim >= min_sim or (pinned and sim >= PINNED_MIN_SIM):
-                scored.append((weighted, sim, kid, title, content, d, conf, pol, tags_str, emb))
+                scored.append((weighted, sim, kid, title, content, d, conf, pol, tags_str, privacy or DEFAULT_PRIVACY, emb))
         scored.sort(key=lambda x: x[0], reverse=True)
     selected = []
     for row in scored:
@@ -779,12 +800,13 @@ def search_knowledge(query: str, user_id: str, min_sim: float,
         f"search_knowledge: selected={len(selected)} embed_ms={_embed_ms:.1f} "
         f"scan_ms={_scan_ms:.1f} mean_sim={_mean_sim:.3f}")
     out = []
-    for _, sim, kid, title, content, d, conf, pol, tags_str, _ in selected:
+    for _, sim, kid, title, content, d, conf, pol, tags_str, privacy, _ in selected:
         out.append({
             "sim": sim, "id": kid, "title": title or "",
             "content": content or "", "domain": d or "",
             "confidence": conf, "policy": pol or "normal",
             "tags": parse_tags(tags_str),
+            "privacy": privacy or DEFAULT_PRIVACY,
         })
     return out
 
@@ -904,21 +926,50 @@ def format_source_policy_summary(user_id: str) -> str:
 
 def build_context_block(query: str, mem_hits: list, know_hits: list,
                         source_policy_text: str, conv_expansion: str = None) -> str:
+    # Split recall hits by privacy tier (routing-aware privacy gate).
+    # local_only content is emitted in a clearly-delimited section the
+    # sentra-router strips before cloud requests; cloud_ok stays in the
+    # normal recall block. conv_expansion is treated as cloud_ok this loop
+    # (see TODO.md known-gaps).
+    # Fail-closed: only cloud_ok (or default cloud_ok) reaches the cloud section;
+    # local_only AND the reserved 'household' value both strip before cloud.
+    mem_cloud = [h for h in mem_hits if (h.get("privacy") or DEFAULT_PRIVACY) == "cloud_ok"]
+    mem_local = [h for h in mem_hits if (h.get("privacy") or DEFAULT_PRIVACY) != "cloud_ok"]
+    know_cloud = [h for h in know_hits if (h.get("privacy") or DEFAULT_PRIVACY) == "cloud_ok"]
+    know_local = [h for h in know_hits if (h.get("privacy") or DEFAULT_PRIVACY) != "cloud_ok"]
+
     sections = []
-    if mem_hits:
-        sections.append(f"{RECALL_BLOCK_MARKER}\n{format_memory_recall(mem_hits)}")
+    # Cloud-ok section (normal recall marker)
+    cloud_parts = []
+    if mem_cloud:
+        cloud_parts.append(format_memory_recall(mem_cloud))
+    if know_cloud:
+        cloud_parts.append(f"Knowledge Notes:\n{format_knowledge_recall(know_cloud)}")
     if conv_expansion:
-        sections.append(f"Related conversation transcript:\n{conv_expansion}")
-    if know_hits:
-        sections.append(f"Knowledge Notes:\n{format_knowledge_recall(know_hits)}")
+        cloud_parts.append(f"Related conversation transcript:\n{conv_expansion}")
+    if cloud_parts:
+        sections.append(f"{RECALL_BLOCK_MARKER}\n" + "\n\n".join(cloud_parts))
+
+    # Local-only section (strip-before-cloud marker)
+    local_parts = []
+    if mem_local:
+        local_parts.append(format_memory_recall(mem_local))
+    if know_local:
+        local_parts.append(f"Knowledge Notes:\n{format_knowledge_recall(know_local)}")
+    if local_parts:
+        sections.append(f"{LOCAL_ONLY_SECTION_MARKER}\n" + "\n\n".join(local_parts))
+
     sections.append(f"Source Policy:\n{source_policy_text}")
     sections.append(f"User's Current Question:\n{query}")
     return truncate_to_budget("\n\n".join(sections), RECALL_TOKEN_BUDGET)
 
 # ───────────────────────── Memory storage ─────────────────────────
 def store_memory(user_id: str, conv_id: str, user_text: str, asst_text: str,
-                 tags: str = None, pinned: bool = False) -> Optional[int]:
+                 tags: str = None, pinned: bool = False, privacy: str = None) -> Optional[int]:
     """Store a memory. Returns memory ID or None if skipped (dedup/embed failure)."""
+    priv = (privacy or DEFAULT_PRIVACY).strip().lower()
+    if priv not in PRIVACY_VALUES:
+        priv = DEFAULT_PRIVACY
     embed_input = (
         f"User: {truncate_chars(user_text, MAX_EMBED_USER_CHARS)}\n"
         f"Assistant: {truncate_chars(asst_text, MAX_EMBED_ASST_CHARS)}"
@@ -946,10 +997,10 @@ def store_memory(user_id: str, conv_id: str, user_text: str, asst_text: str,
                 continue
         cur = conn.execute(
             "INSERT INTO memories(user_id, conversation_id, user_msg, assistant_msg, "
-            "summary, embedding, embedding_model, embedding_dim, tags, pinned) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "summary, embedding, embedding_model, embedding_dim, tags, pinned, privacy) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (user_id, conv_id, user_text, asst_text, embed_input,
-             v.tobytes(), EMBED_MODEL_NAME, EMBED_DIM, tags, 1 if pinned else 0))
+             v.tobytes(), EMBED_MODEL_NAME, EMBED_DIM, tags, 1 if pinned else 0, priv))
         mem_id = cur.lastrowid
         conn.commit()
     _write_obsidian_conversation(conv_id, user_id, user_text, asst_text)
@@ -977,7 +1028,7 @@ def store_pinned_memory(user_id: str, text: str, household: bool = False) -> int
 # ───────────────────────── Knowledge storage ─────────────────────────
 def store_knowledge(user_id: str, content: str, source: str = "",
                     confidence: float = 0.7, scope: str = "user",
-                    tags: str = None, title: str = None) -> int:
+                    tags: str = None, title: str = None, privacy: str = None) -> int:
     """Store a knowledge item. Returns knowledge ID."""
     if MAX_KNOWLEDGE_CHARS and len(content) > MAX_KNOWLEDGE_CHARS:
         raise ValueError(f"Content too large ({len(content)} chars). Limit is {MAX_KNOWLEDGE_CHARS}.")
@@ -985,6 +1036,9 @@ def store_knowledge(user_id: str, content: str, source: str = "",
     confidence = min(1.0, max(0.0, confidence))
     if scope not in {"user", "household", "global"}:
         scope = "user"
+    priv = (privacy or DEFAULT_PRIVACY).strip().lower()
+    if priv not in PRIVACY_VALUES:
+        priv = DEFAULT_PRIVACY
     owner = scope_to_owner(scope, user_id)
     emb_text = f"{title or ''}\n{content}\nsource:{source_domain}"
     v = embed(emb_text)
@@ -993,12 +1047,12 @@ def store_knowledge(user_id: str, content: str, source: str = "",
     with db_connect() as conn:
         cur = conn.execute(
             "INSERT INTO knowledge_items(owner_user_id, scope, title, content, "
-            "source_url, source_domain, confidence, tags, embedding, "
-            "embedding_model, embedding_dim) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "source_url, source_domain, confidence, tags, privacy, embedding, "
+            "embedding_model, embedding_dim) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (owner, scope, title, content,
              source if source else None,
              source_domain if source_domain else None,
-             confidence, tags, v.tobytes(), EMBED_MODEL_NAME, EMBED_DIM))
+             confidence, tags, priv, v.tobytes(), EMBED_MODEL_NAME, EMBED_DIM))
         kid = cur.lastrowid
         conn.commit()
     _write_obsidian_knowledge(kid, owner, title, content, tags, source_domain)

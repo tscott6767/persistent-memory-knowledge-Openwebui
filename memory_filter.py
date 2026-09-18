@@ -1,10 +1,11 @@
 """
-title: Memory Filter v5.1
+title: Memory Filter v5.2
 author: household-ai
 description: Auto-recall and auto-store for persistent memory — adds pattern-based tagging,
-             technical content extraction, and trivial-exchange filtering.
+             technical content extraction, trivial-exchange filtering, and STT
+             wordlist normalization (homophone/misspelling rewriting, e.g. Centra->Sentra).
              Safety net for models that don't proactively call memory_store.
-version: 5.1.0
+version: 5.2.0
 """
 
 import os
@@ -13,6 +14,60 @@ import re
 import logging
 
 logger = logging.getLogger("memory_filter")
+
+# ───────────────────────── STT Wordlist Normalization ─────────────────────────
+# Homophone/misspelling normalizer driven by a plain-text wordlist file.
+# One "<wrong> -> <right>" pair per line, '#' comments. mtime-cached so edits
+# apply on the next message without a restart. The runtime file lives next to
+# memory_core.py in the OWUI data dir (set OWUI_WORDLIST_PATH to override).
+_WORDLIST_PATH = os.environ.get(
+    "OWUI_WORDLIST_PATH",
+    os.path.join(os.environ.get("OWUI_DATA_PATH", "/app/backend/data"), "wordlist.txt"),
+)
+
+_wl = {"stat": None, "regex": None, "map": {}}
+
+
+def _load_wordlist():
+    """Load/reload the wordlist only when the file changes. Returns the regex."""
+    try:
+        st = os.stat(_WORDLIST_PATH)
+    except OSError:
+        return _wl["regex"]  # file missing -> keep last good rules (or None)
+    if _wl["stat"] == (st.st_mtime_ns, st.st_size):
+        return _wl["regex"]  # unchanged since last load
+    pairs = []
+    try:
+        with open(_WORDLIST_PATH, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#") or "->" not in line:
+                    continue
+                wrong, right = (p.strip() for p in line.split("->", 1))
+                if wrong and right:
+                    pairs.append((wrong.lower(), right))
+    except OSError:
+        return _wl["regex"]
+    _wl["stat"] = (st.st_mtime_ns, st.st_size)
+    _wl["map"] = dict(pairs)
+    _wl["regex"] = (
+        re.compile(r"\b(" + "|".join(re.escape(w) for w in _wl["map"]) + r")\b",
+                   re.IGNORECASE)
+        if pairs else None
+    )
+    return _wl["regex"]
+
+
+def _normalize_words(text: str) -> str:
+    """Apply wordlist replacements to text, preserving case."""
+    rx = _load_wordlist()
+    if not rx:
+        return text
+    def _fix(m):
+        right = _wl["map"][m.group(0).lower()]
+        return right.capitalize() if m.group(0)[0].isupper() else right
+    return rx.sub(_fix, text)
+
 
 # ── Lazy import (same pattern as memory_tool.py) ──
 _mc = None
@@ -155,6 +210,14 @@ class Filter:
             if not last:
                 return body
 
+            # STT wordlist normalization — rewrite homophones/misspellings
+            # (e.g. Centra -> Sentra) so both recall and the model see canonical text.
+            if isinstance(last_raw, str):
+                norm = _normalize_words(last_raw)
+                if norm != last_raw:
+                    messages[-1]["content"] = norm
+                    last = norm.strip()
+
             # Strip --private flag if present (prevents recall AND storage)
             query_text = re.sub(r"\s*--private\b", "", last).strip()
             if not query_text:
@@ -228,6 +291,9 @@ class Filter:
             user_text = mc.strip_recall_block(user.get("content", "")).strip()
             if not user_text:
                 return body
+
+            # STT wordlist normalization — store canonical spelling.
+            user_text = _normalize_words(user_text)
 
             # Skip if --private flag
             if "--private" in user_text.lower():

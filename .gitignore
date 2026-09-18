@@ -45,3 +45,9 @@ internal-tools/
 # This repo has a LIVE PUBLIC REMOTE.
 TODO.md
 PIN-CLEANUP-2026-09-14.md
+
+# Superseded duplicates of the old core, untracked and not worth publishing:
+# legacy/memory_core.py holds two internal host addresses in its model-config constants.
+# Added 2026-09-18 during the publish scan. The folder's README and the V4.1 export ARE tracked.
+legacy/memory_core.py
+legacy/memory_core_real.py
