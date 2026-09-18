@@ -39,3 +39,9 @@ pin_audit_report.txt
 
 # Local-only ops tooling (never publish)
 internal-tools/
+
+# Local-only documents (never publish) — added 2026-09-18, step 1 of this repo's own plan
+# in TODO.md: these two are NOT covered by any rule and a bulk commit would publish them.
+# This repo has a LIVE PUBLIC REMOTE.
+TODO.md
+PIN-CLEANUP-2026-09-14.md
