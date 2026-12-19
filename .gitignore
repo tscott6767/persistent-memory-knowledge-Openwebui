@@ -51,3 +51,7 @@ PIN-CLEANUP-2026-09-14.md
 # Added 2026-09-18 during the publish scan. The folder's README and the V4.1 export ARE tracked.
 legacy/memory_core.py
 legacy/memory_core_real.py
+
+# Superseded filter snapshots kept locally as a rollback chain — never publish.
+# Added 2026-12-19 during the v5.6.2 publish pass.
+legacy/memory_filter_5_*.py

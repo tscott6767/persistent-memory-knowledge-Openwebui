@@ -2,7 +2,29 @@
 
 A hybrid **Filter + Tool** architecture that gives Open WebUI persistent memory, semantic knowledge search, and source policy management — all stored locally in SQLite with vector embeddings.
 
+**Current versions:** Memory Filter **v5.6.2** · Memory Core **v5.3** · Memory Tool **v5.2.1** · System Prompt **v4**
+
 ## What's New
+
+### v5.6.2 — Memory Filter (Dec 2026)
+- **Recall guards** — the inlet no longer runs full auto-recall on an automation's own instruction text, and the text that gets embedded is capped at 1,000 characters. Fixes a ~96-second app-wide freeze: an automation prompt embedded at full length, three times per turn, synchronously inside Open WebUI's event loop.
+- **Kill switch:** `SENTRA_RECALL_GUARD=0` (this restores the old behaviour).
+
+### v5.6.0 — Memory Filter (Nov 2026)
+- **Router-tag unwrap** — if a router prepends its own `[router: ...]` tag to a reply, the filter removes it before the transient-marker guard and before storing. Without this, every non-stream caller (voice satellites, headless clients) had every reply skipped.
+
+### v5.5.0 — Memory Filter (Nov 2026)
+- **Transient-marker guard** — never auto-store a reply that carries a per-request router marker (`[SENTRA-TIER`, `[router: `). Those are facts about one request, not durable memories.
+- **Kill switch:** `SENTRA_TRANSIENT_GUARD=0`.
+
+### v5.4.0 — Memory Filter (Nov 2026)
+- **Auto-store guards** — automation prompt text is never stored as a memory, and an exact repeat of text already stored is suppressed. Prevents wide, self-similar records from crowding out the narrow record that holds the answer.
+- **Kill switch:** `SENTRA_AUTOSTORE_GUARD=0`.
+
+### v5.3 — Memory Core (Oct 2026)
+- **Ranking budget** — every non-similarity term is scaled so their sum cannot exceed a typical similarity gap. Similarity decides; metadata and age break ties.
+- **Pinned-item cap** — at most one pinned item per result set, and a hard ceiling on the size of the pinned set enforced at ingest (`SENTRA_PIN_CAP`, default 60).
+- **Time decay capped** — old memories can still be recalled.
 
 ### v5.1 — Memory Filter (Aug 2026)
 - **Pattern-based auto-tagging** — Detects infrastructure, path, decision, config, hardware, and fix patterns in assistant responses. Tagged exchanges get enhanced embeddings for better future recall.
@@ -18,6 +40,10 @@ A hybrid **Filter + Tool** architecture that gives Open WebUI persistent memory,
 
 - **Auto-recall** — Relevant past conversations and knowledge are automatically injected as context into every new message (Filter inlet)
 - **Auto-store** — Each conversation exchange is automatically saved as a memory (Filter outlet)
+- **Auto-store guards** — automation prompt text and exact repeats are never stored (v5.4)
+- **Transient-marker guard** — per-request router markers are never stored as durable memories (v5.5)
+- **Router-tag unwrap** — a router's own leading tag is stripped before the guards run (v5.6)
+- **Recall guards** — automation prompts skip recall and the embedded query is capped (v5.6.2)
 - **Pattern-based tagging** — Technical content is auto-detected and tagged (infrastructure, path, decision, config, hardware, fix) for better searchability
 - **Trivial exchange filtering** — Short acknowledgment responses are skipped to keep the memory store clean
 - **Model-callable tools** — The LLM can search, store, list, delete, and pin memories/knowledge via function-calling (no text command parsing)
@@ -25,6 +51,7 @@ A hybrid **Filter + Tool** architecture that gives Open WebUI persistent memory,
 - **Knowledge items** — Curated facts/references with source domains, confidence scores, and tags
 - **Source policies** — Mark domains as preferred, unreliable, or blocked; recall results are adjusted accordingly
 - **Scopes** — User (personal), Household (shared), and Global (all users) scopes for both memories and knowledge
+- **Privacy tiers** — `local_only` / `household` / `cloud_ok` on every memory and knowledge item
 - **Obsidian vault sync** — Memories and knowledge are mirrored to Markdown files in an Obsidian-compatible vault structure
 - **Token-aware truncation** — Uses tiktoken when available, falls back to char/4
 - **Adaptive deduplication** — Thresholds adjust based on corpus size
@@ -36,7 +63,7 @@ A hybrid **Filter + Tool** architecture that gives Open WebUI persistent memory,
 | Component | File | Role |
 |-----------|------|------|
 | **Shared core** | `memory_core.py` | DB schema, embeddings, search, storage, formatting, Obsidian sync — imported by both Filter and Tool |
-| **Filter** | `memory_filter.py` | Inlet: auto-recall. Outlet: auto-store with pattern tagging + trivial filtering. |
+| **Filter** | `memory_filter.py` | Inlet: auto-recall. Outlet: auto-store with pattern tagging + trivial filtering + guards. |
 | **Tool** | `memory_tool.py` | All memory/knowledge/source operations as model-callable methods |
 | **Migration** | `migrate_v5.py` | Schema check, function cleanup, core installation |
 | **System prompt** | `system prompt.md` | Reference system prompt with Memory Storage Protocol and 5-layer hierarchy |
@@ -58,14 +85,14 @@ This dual approach ensures:
 2. Models that don't (or can't) still get coverage from the filter
 3. Technical content gets properly tagged and enhanced for future searchability
 
-## Memory Filter v5.1 Details
+## Memory Filter Details
 
 ### Pattern Detection
 
 The filter scans assistant responses for storeable technical content using regex patterns across 6 categories:
 
 | Tag | Detects |
-|-----|--------|
+|-----|---------|
 | `infrastructure` | Commands (systemctl, docker, cmake, pct, qm), flags (--port, --ctx-size, -ngl), binary paths |
 | `path` | File paths starting with /opt, /etc, /var, /usr, /home, /projects, /models, etc. |
 | `decision` | Switch/choose/decided/migrated/deprecated/decommissioned language |
@@ -83,6 +110,20 @@ Exchanges are skipped when:
 - The assistant response is under 30 characters (unless patterns are detected)
 - The response is a pure acknowledgment ("ok", "got it", "will do", etc.)
 - The response is very short with no sentence punctuation
+
+### Auto-store and auto-recall guards (v5.4 – v5.6.2)
+
+The filter refuses to store, and refuses to recall for, things that are not records of anything:
+
+| Guard | What it skips | Kill switch |
+|-------|---------------|-------------|
+| **Automation prompt** (v5.4) | A "user" turn that is an automation's own instruction text — matched against `AUTOMATION_PROMPT_OPENERS` and a 120-character minimum | `SENTRA_AUTOSTORE_GUARD=0` |
+| **Exact repeat** (v5.4) | Text whose first 200 characters already exist in the user's last 1,000 memories | `SENTRA_AUTOSTORE_GUARD=0` |
+| **Transient marker** (v5.5) | A reply whose first line carries a per-request router marker (`[SENTRA-TIER`, `[router: `) | `SENTRA_TRANSIENT_GUARD=0` |
+| **Router tag unwrap** (v5.6) | Not a skip — the router's own leading `[router: ...]` tag is removed before the guard runs | — |
+| **Recall guard** (v5.6.2) | Auto-recall on an automation prompt; and the embedded query is capped at 1,000 characters | `SENTRA_RECALL_GUARD=0` |
+
+**Add your own automation openers.** `AUTOMATION_PROMPT_OPENERS` is a list of lowercased prefixes matched against the first line of the "user" turn. The entries shipped here are examples from the reference deployment — replace them with your own. An incomplete list is invisible while the transient-marker guard is skipping non-stream replies anyway; removing that blanket exposes every automation whose prompt is not listed.
 
 ## Tool Methods (model-callable)
 
@@ -125,7 +166,7 @@ Exchanges are skipped when:
 
 ## Requirements
 
-- **Open WebUI** v0.5.x+ (tested on v0.10.0)
+- **Open WebUI** v0.5.x+ (tested on v0.11.1)
 - **Python packages** (inside the OWUI container):
   - `numpy`
   - `sentence-transformers` (for the `BAAI/bge-m3` embedding model)
@@ -167,7 +208,7 @@ The script will:
 
 3. **Create the Filter in OWUI:**
    - Admin → Functions → New Filter
-   - Name: `Memory Filter v5.1`
+   - Name: `Memory Filter v5.6.2`
    - Paste contents of `memory_filter.py`
    - Set as global, activate
 
@@ -202,7 +243,7 @@ All data is stored in SQLite (`memories.db` in the OWUI data directory). No exte
 | `knowledge_items` | Curated knowledge entries |
 | `source_policies` | Domain trust/block rules |
 | `config` | Key-value settings (full_detail_tags) |
-| `schema_version` | Version tracking (currently v4) |
+| `schema_version` | Version tracking (currently v5) |
 
 ## Configuration
 
@@ -212,6 +253,14 @@ All configuration is via environment variables (set in OWUI container):
 |----------|---------|-------------|
 | `OWUI_DATA_PATH` | `/app/backend/data` | Path to OWUI data directory |
 | `OWUI_HOUSEHOLD_MEMBERS` | *(empty)* | Comma-separated Open WebUI user UUIDs that share the "household" scope, e.g. `OWUI_HOUSEHOLD_MEMBERS="uuid1,uuid2"`. Users not in this list fall back to personal scope. Leave unset if you don't use household scope. |
+| `SENTRA_AUTOSTORE_GUARD` | `1` | Set to `0` to disable the v5.4 auto-store guards |
+| `SENTRA_TRANSIENT_GUARD` | `1` | Set to `0` to disable the v5.5 transient-marker guard |
+| `SENTRA_RECALL_GUARD` | `1` | Set to `0` to disable the v5.6.2 recall guards |
+| `SENTRA_PIN_CAP` | `60` | Hard ceiling on the pinned set, enforced at ingest (v5.3) |
+| `SENTRA_MAX_PINNED_IN_RESULTS` | `1` | Maximum pinned items in one result set (v5.3) |
+| `SENTRA_PIN_BONUS` | `0.02` | Ranking bonus for a pinned item (v5.3) |
+| `SENTRA_RECENCY_FLOOR` | `0.90` | Floor on the recency multiplier (v5.3) |
+| `SENTRA_DECAY_MAX` | `0.02` | Maximum time-decay penalty (v5.3) |
 
 ## File Locations (inside container)
 
@@ -233,6 +282,11 @@ All configuration is via environment variables (set in OWUI container):
 
 | Version | Date | Changes |
 |---------|------|---------|
+| Memory Filter v5.6.2 | Dec 2026 | Recall guards: skip auto-recall on automation prompt text; cap the embedded query at 1,000 chars (fixes a ~96 s app-wide freeze) |
+| Memory Filter v5.6.0 | Nov 2026 | Router-tag unwrap: remove a router's own leading `[router: ...]` tag before the guard and before storing |
+| Memory Filter v5.5.0 | Nov 2026 | Transient-marker guard: never auto-store a reply carrying a per-request router marker |
+| Memory Filter v5.4.0 | Nov 2026 | Auto-store guards: automation-prompt + exact-repeat suppression |
+| Memory Core v5.3 | Oct 2026 | Ranking budget (similarity decides, metadata breaks ties); max 1 pinned item per result set; pin cap at ingest; time decay capped |
 | Memory Core v5.2.1 | Sep 2026 | `memory_store` defaults to UNPINNED (`pin=` opt-in) so routine output can't claim recall priority; tags + dedup honoured on the manual store path; `privacy` column (cloud_ok/local_only/household, schema v5) threads store/search for the routing-aware privacy gate |
 | Memory Core v5.2 | Sep 2026 | Pinned items must clear a 0.45 relevance floor and no longer bypass the similarity gates — root-cause fix for "clouded recall" (pinned junk at sim 0.31–0.48 was crowding the auto-recall slots) |
 | Memory Filter v5.1 | Aug 2026 | Pattern-based tagging, technical content extraction, trivial exchange filtering |
