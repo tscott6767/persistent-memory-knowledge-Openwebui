@@ -2,7 +2,7 @@
 
 A hybrid **Filter + Tool** architecture that gives Open WebUI persistent memory, semantic knowledge search, and source policy management — all stored locally in SQLite with vector embeddings.
 
-**Current versions:** Memory Filter **v5.6.2** · Memory Core **v5.3** · Memory Tool **v5.2.1** · System Prompt **v4**
+**Current versions:** Memory Filter **v5.6.2** · Memory Core **v5.3-K** · Memory Tool **v5.2.1** · System Prompt **v4**
 
 ## What's New
 
@@ -20,6 +20,9 @@ A hybrid **Filter + Tool** architecture that gives Open WebUI persistent memory,
 ### v5.4.0 — Memory Filter (Nov 2026)
 - **Auto-store guards** — automation prompt text is never stored as a memory, and an exact repeat of text already stored is suppressed. Prevents wide, self-similar records from crowding out the narrow record that holds the answer.
 - **Kill switch:** `SENTRA_AUTOSTORE_GUARD=0`.
+
+### v5.3-K — Memory Core (Nov 2026)
+- **Knowledge-layer ranking** — the same metadata budget applied to `search_knowledge`: recency softened to a 0.90 floor instead of a 30-day halving, so results are relevance-ordered rather than age-ordered.
 
 ### v5.3 — Memory Core (Oct 2026)
 - **Ranking budget** — every non-similarity term is scaled so their sum cannot exceed a typical similarity gap. Similarity decides; metadata and age break ties.
@@ -261,6 +264,9 @@ All configuration is via environment variables (set in OWUI container):
 | `SENTRA_PIN_BONUS` | `0.02` | Ranking bonus for a pinned item (v5.3) |
 | `SENTRA_RECENCY_FLOOR` | `0.90` | Floor on the recency multiplier (v5.3) |
 | `SENTRA_DECAY_MAX` | `0.02` | Maximum time-decay penalty (v5.3) |
+| `SENTRA_K_CONF_SCALE` | `0.04` | Confidence weight in `search_knowledge` (v5.3-K) |
+| `SENTRA_K_POLICY_BONUS` | `0.04` | Source-policy weight in `search_knowledge` (v5.3-K) |
+| `SENTRA_K_GLOBAL_BONUS` | `0.01` | Global-scope weight in `search_knowledge` (v5.3-K) |
 
 ## File Locations (inside container)
 
@@ -286,6 +292,7 @@ All configuration is via environment variables (set in OWUI container):
 | Memory Filter v5.6.0 | Nov 2026 | Router-tag unwrap: remove a router's own leading `[router: ...]` tag before the guard and before storing |
 | Memory Filter v5.5.0 | Nov 2026 | Transient-marker guard: never auto-store a reply carrying a per-request router marker |
 | Memory Filter v5.4.0 | Nov 2026 | Auto-store guards: automation-prompt + exact-repeat suppression |
+| Memory Core v5.3-K | Nov 2026 | The same metadata budget applied to `search_knowledge` (recency floor 0.90; scaled confidence, policy and global bonuses) — results are relevance-ordered, not age-ordered |
 | Memory Core v5.3 | Oct 2026 | Ranking budget (similarity decides, metadata breaks ties); max 1 pinned item per result set; pin cap at ingest; time decay capped |
 | Memory Core v5.2.1 | Sep 2026 | `memory_store` defaults to UNPINNED (`pin=` opt-in) so routine output can't claim recall priority; tags + dedup honoured on the manual store path; `privacy` column (cloud_ok/local_only/household, schema v5) threads store/search for the routing-aware privacy gate |
 | Memory Core v5.2 | Sep 2026 | Pinned items must clear a 0.45 relevance floor and no longer bypass the similarity gates — root-cause fix for "clouded recall" (pinned junk at sim 0.31–0.48 was crowding the auto-recall slots) |
